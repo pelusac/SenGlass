@@ -1,0 +1,308 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <WiFi.h>
+#include <WiFiUdp.h>
+#include "eda_max30009.hpp"
+
+// Cabeceras nativas de FreeRTOS en ESP32
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
+
+// Librerías de los sensores
+#include "MAX30105.h"
+#include "SparkFun_MLX90632_Arduino_Library.h"
+
+
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+MAX30105 bioSensor;
+MLX90632 tempSensor;
+eda_max30009 sensorBioimpedancia(Wire);
+//nomenclatura sensores index
+enum sensorType {
+    SENSOR_PPG = 0,
+    SENSOR_EDA = 1,
+    SENSOR_ST =2
+};
+//structura para los datos
+struct __attribute__((packed)) dataPacket {
+    uint8_t sensorType; //8 bits
+    uint16_t count;     //16 bits
+    float data;         //32 bits 7bytes en total
+};
+//contadores paquetes
+uint16_t count_ppg = 0;
+uint16_t count_eda = 0;
+uint16_t count_st = 0;
+
+///Dato = estructura con identificador contador y dato
+// Objeto Mutex para proteger el bus I2C-Recomendado IA
+SemaphoreHandle_t i2cMutex;
+//Objeto para la cola de datos de los sensores
+QueueHandle_t queueSensor;
+
+
+volatile uint32_t greenRawGlobal = 0;
+volatile float tempPielGlobal = 0.0;
+
+
+
+// Configuración de red WiFi y destino UDP
+const char *ssid = "smartChairEPS";          //  Cambiar por tu red
+const char *password = "smartChairEPS";    //  Cambiar por tu contraseña
+const char *udpAddress = "255.255.255.255";  //  Cambiar por la IP de tu PC/Servidor
+const int udpPort = 12345;                 // Puerto UDP
+/* const char *ssid = "MiFibra-B9DE";          //  Cambiar por tu red
+const char *password = "hrsYC9kR";    //  Cambiar por tu contraseña
+const char *udpAddress = "255.255.255.255";  //  Cambiar por la IP de tu PC/Servidor
+const int udpPort = 12345;                 // Puerto UDP */
+
+WiFiUDP udp;
+
+
+
+
+/**
+ * TASK 1 Lectura MAX30101 Núcleo 1 250Hz
+*/
+void TaskMAX30101( void *pvParameters ){
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+    const TickType_t xFrequency = pdMS_TO_TICKS(4); // 250 Hz (4 ms)
+    for ( ;; ){
+        
+        //Solicita control del bus I2C. Espera máximo 10 ms si está trabajando
+        if ((xTaskGetTickCount() - xLastWakeTime) > xFrequency) {
+            xLastWakeTime = xTaskGetTickCount();
+        }
+        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+            bioSensor.check();
+            while (bioSensor.available()) {
+                uint32_t greenVal = bioSensor.getFIFOGreen();
+                bioSensor.nextSample();
+                greenRawGlobal = greenVal;
+                dataPacket biosensorData;
+                biosensorData.sensorType = SENSOR_PPG;
+                count_ppg++;
+                biosensorData.count = count_ppg;
+                biosensorData.data = (float)greenRawGlobal;
+                xQueueSend( queueSensor, &biosensorData, 0); 
+                //Serial.println(greenRawGlobal);
+            }
+            //  liberamos el i2c
+            xSemaphoreGive(i2cMutex);
+        }
+        // 3. Pausa breve (4 ms ~250Hz) para ceder tiempo al planificador de FreeRTOS---Recomendado IA--es correcto pausar una tarea sn bloquear el procesador
+        //vTaskDelay(pdMS_TO_TICKS(4));
+        //Sustituimo vTaskDelay por un retardo preciso de 4ms-250Hz
+        vTaskDelayUntil(&xLastWakeTime, xFrequency);
+    }
+}
+
+/**
+ * TASK 2 Lectura MLX90632
+*/
+void TaskMLX90632(void *pvParameters) {
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+    const TickType_t xFrequency = pdMS_TO_TICKS(200); // 5 Hz (200 ms)
+    for (;;) {
+        //Si la tarea se atrasa se resetea el tiempo  CHATGPT
+        if ((xTaskGetTickCount() - xLastWakeTime) > xFrequency) {
+            xLastWakeTime = xTaskGetTickCount();
+        }
+         //Ejecución precisa a 5Hz 200ms
+        vTaskDelayUntil( &xLastWakeTime, xFrequency);
+        // solicita el uso del I2c si se está procesando algo, como la fifo del max30101 espera sin bloqueos 100ms
+        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            
+            // Leemos la temperatura del objeto/piel
+            tempPielGlobal = tempSensor.getObjectTemp();
+            
+            // Liberamos el bus I2C 
+            xSemaphoreGive(i2cMutex);
+            dataPacket tempData;
+            tempData.sensorType = SENSOR_ST;
+            count_st++;
+            tempData.count = count_st;
+            tempData.data = (float)tempPielGlobal;
+            xQueueSend( queueSensor, &tempData, 0); 
+            // Mostramos por la consola debug
+            //Serial.printf("- TEMP objeto: %.2f °C | GREEN RAW: %u -\n", tempPielGlobal, greenRawGlobal);
+        }
+        //  Espera no bloqueante 1 segundo entre lecturas de temperatura
+        //vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+/**
+ * TASK 3 Lectura MAX30009 Prueba
+ */
+void TaskMAX30009 (void *pvParameters){
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+    const TickType_t xFrequency = pdMS_TO_TICKS(20); // 50 Hz (20 ms)
+    float edaData = 0.0;
+    for(;;){
+        if ((xTaskGetTickCount() - xLastWakeTime) > xFrequency) {
+            xLastWakeTime = xTaskGetTickCount();
+        }
+        vTaskDelayUntil( &xLastWakeTime, xFrequency); //20ms
+        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+            ////! QUITAR LA NEGACIón
+            if ( !sensorBioimpedancia.isRunning()){
+                dataPacket tempData;
+                tempData.sensorType = SENSOR_EDA;
+                count_eda++;
+                tempData.count = count_eda;
+                tempData.data = random();
+                //tempData.data = sensorBioimpedancia.readData( &edaData );
+                xQueueSend( queueSensor, &tempData, 0); 
+            }
+            xSemaphoreGive( i2cMutex );
+        }
+    }
+}
+
+/**
+ * TASK 4 Gestión UDP
+*/
+void TaskUDP(void *pvParameters) {
+    dataPacket dataSensor;
+    for (;;) {
+        //vTaskDelay(pdMS_TO_TICKS(250)); // Enviar cada 500 ms no bloqueante
+        if(xQueueReceive(queueSensor, &dataSensor, portMAX_DELAY) == pdTRUE){
+            if (WiFi.status() == WL_CONNECTED) {
+                //Serial.println("conectado a wifi");
+                udp.beginPacket(udpAddress, udpPort);
+                udp.printf("%u,%u,%.2f\n", dataSensor.sensorType, dataSensor.count, dataSensor.data);
+                //udp.write((uint8_t*)&dataSensor, sizeof(dataSensor));
+                //Serial.println("He enviado un paquete");
+                Serial.printf("%u,%u,%.2f\n", dataSensor.sensorType, dataSensor.count, dataSensor.data);
+                
+                udp.endPacket();
+            }
+        }
+    }
+}
+
+void setup() {
+    Serial.begin(115200);
+    Wire.begin(SDA_PIN, SCL_PIN);
+    Wire.setClock(400000); 
+
+    Serial.printf("\nConectando a la red WiFi: %s", ssid);
+    WiFi.begin(ssid, password);
+    
+    int reintentos = 0;
+    while (WiFi.status() != WL_CONNECTED && reintentos < 20) {
+        delay(500);
+        Serial.print(".");
+        reintentos++;
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.printf("\n[OK] WiFi Conectado. IP del ESP32: %s\n", WiFi.localIP().toString().c_str());
+        
+        // Iniciamos el socket UDP
+        udp.begin(udpPort); 
+    } else {
+        Serial.println("\n[ERROR] No se pudo conectar al WiFi. Revisa el SSID/Password.");
+    }
+
+    // 2. Creamos el Semáforo Mutex para el bus I2C
+    i2cMutex = xSemaphoreCreateMutex();
+    queueSensor = xQueueCreate(100, sizeof(dataPacket));
+
+    if (i2cMutex == NULL) {
+        Serial.println("Error: No se pudo crear el Mutex I2C");
+        while (1); // Detenemos la ejecución si falla la memoria---COPIADO DE IA
+    }
+
+   /*  sensorBioimpedancia.start();
+    while(sensorBioimpedancia.isRunning()!=1)
+    {
+        Serial.println("[ERROR] No pudo iniciarse");
+        Serial.println(sensorBioimpedancia.isRunning());
+        sensorBioimpedancia.start();
+    }
+    Serial.println("[OK] Sensor bioimpedancia funcionando correctamente"); */
+
+
+    if (!bioSensor.begin(Wire, I2C_SPEED_FAST)) {
+        Serial.println("[ERROR] MAX30101 no detectado en 0x57");
+    } else {
+        Serial.println("[OK] MAX30101 detectado en 0x57");
+        
+        byte powerLevel = 0x1F;   // Potencia de LED (~6mA)
+        byte sampleAverage = 4;   // Promedia 4 muestras para suavizar la onda
+        byte ledMode = 3;          // Modo 3 LEDs (Rojo e Infrarrojo y verde)
+        int sampleRate = 1000;      // 100 Hz (100 muestras/seg)
+        int pulseWidth = 118;      // Ancho de pulso de 411 us
+        int adcRange = 4096;       // Rango ADC
+        
+        bioSensor.setup(powerLevel, sampleAverage, ledMode, sampleRate, pulseWidth, adcRange);
+        bioSensor.setPulseAmplitudeRed(0);
+        bioSensor.setPulseAmplitudeIR(0);
+        bioSensor.setPulseAmplitudeGreen(0x1F);
+    }
+
+    // 3. Inicialización del MLX90632 (Temperatura Infrarroja) en 0x3B
+    MLX90632::status statusError;
+    if (!tempSensor.begin(0x3B, Wire, statusError)) {
+        Serial.println("[ERROR] MLX90632 no detectado en 0x3B");
+    } else {
+        Serial.println("[OK] MLX90632 detectado en 0x3B");
+    }
+
+    // Tarea MAX30101 -> Núcleo 0 (Prioridad 2, mayor prioridad para no perder muestras)
+    xTaskCreatePinnedToCore(
+        TaskMAX30101,     // Función de la tarea
+        "TaskMAX30101",   // Nombre descriptivo
+        4096,             // Tamaño de la pila (Stack size en bytes)
+        NULL,             // Parámetros de entrada
+        4,                // Prioridad (4 = Alta)
+        NULL,             // Manejador de la tarea
+        1                 // Núcleo 1
+    );
+
+    // Tarea MLX90632 -> Núcleo 1 (Prioridad 1)
+    xTaskCreatePinnedToCore(
+        TaskMLX90632,     // Función de la tarea
+        "TaskMLX90632",   // Nombre descriptivo
+        4096,             // Tamaño de la pila
+        NULL,             // Parámetros de entrada
+        2,                // Prioridad (1 = Normal)
+        NULL,             // Manejador de la tarea
+        1                 // Núcleo 1
+    );
+
+    // Tarea MLX90632 -> Núcleo 1 (Prioridad 1)
+    xTaskCreatePinnedToCore(
+        TaskMAX30009,     // Función de la tarea
+        "TaskMAX30009",   // Nombre descriptivo
+        4096,             // Tamaño de la pila
+        NULL,             // Parámetros de entrada
+        3,                // Prioridad (1 = Normal)
+        NULL,             // Manejador de la tarea
+        1                 // Núcleo 1
+    );
+   
+    //Tarea UDP 
+    xTaskCreatePinnedToCore(
+        TaskUDP,      
+        "TaskUDP",      
+        4096, 
+        NULL, 
+        1, 
+        NULL, 
+        0
+    ); 
+
+    Serial.println("\n....FreRTOS iniciado bien");
+}
+
+ 
+
+void loop() {
+    vTaskDelay(pdMS_TO_TICKS(1000));
+}

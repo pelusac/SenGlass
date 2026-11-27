@@ -1,0 +1,33 @@
+import socket
+from datetime import datetime
+
+
+UDP_IP = "0.0.0.0"   # Escucha en todas las interfaces de red de la VM
+UDP_PORT = 12345     # Puerto UDP configurado en el ESP32
+NOMBRE_ARCHIVO = "datos_recibidos.txt"
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind((UDP_IP, UDP_PORT))
+
+print(f"Escuchando UDP en el puerto {UDP_PORT} y guardando en '{NOMBRE_ARCHIVO}'...")
+print("Presiona Ctrl+C para detener la prueba.\n")
+
+with open(NOMBRE_ARCHIVO, "a", encoding="utf-8") as f:
+    try:
+        while True:
+            data, addr = sock.recvfrom(1024)
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+            linea = data.decode('utf-8', errors='ignore').strip()
+            
+            for sub_linea in linea.splitlines():
+                if sub_linea.strip():
+                    # Formato: [YYYY-MM-DD HH:MM:SS.mmm] datos...
+                    linea_con_ts = f"[{now_str}] {sub_linea.strip()}"
+                    print(linea_con_ts)
+                    f.write(linea_con_ts + "\n")
+            f.flush()  # Escritura inmediata en disco
+            
+    except KeyboardInterrupt:
+        print(f"\nPrueba finalizada. Datos guardados en '{NOMBRE_ARCHIVO}'.")
+    finally:
+        sock.close()

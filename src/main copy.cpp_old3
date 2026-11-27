@@ -1,0 +1,247 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <WiFi.h>
+#include <WiFiUdp.h>
+#include "eda_max30009.hpp"
+
+// Cabeceras nativas de FreeRTOS en ESP32
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
+
+// Librerías de los sensores
+#include "MAX30105.h"
+#include "SparkFun_MLX90632_Arduino_Library.h"
+#include "heartRate.h"
+
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+MAX30105 bioSensor;
+MLX90632 tempSensor;
+
+eda_max30009 sensorBioimpedancia(Wire);
+
+// Objeto Mutex para proteger el bus I2C-Recomendado IA
+SemaphoreHandle_t i2cMutex;
+
+
+long lastBeat = 0;
+float beatsPerMinute = 0;
+int beatAvg = 0;
+float tempPielGlobal = 0.0;
+
+// Variables para promedio móvil de BPM
+const byte RATE_SIZE = 4;
+byte rates[RATE_SIZE];
+byte rateSpot = 0;
+
+// Configuración de red WiFi y destino UDP
+const char *ssid = "smartChairEPS";          //  Cambiar por tu red
+const char *password = "smartChairEPS";    //  Cambiar por tu contraseña
+const char *udpAddress = "192.168.0.1";  //  Cambiar por la IP de tu PC/Servidor
+const int udpPort = 12345;                 // Puerto UDP
+/* const char *ssid = "MiFibra-B9DE";          //  Cambiar por tu red
+const char *password = "hrsYC9kR";    //  Cambiar por tu contraseña
+const char *udpAddress = "255.255.255.255";  //  Cambiar por la IP de tu PC/Servidor
+const int udpPort = 12345;                 // Puerto UDP */
+
+WiFiUDP udp;
+
+
+
+
+/**
+ * TASK 1 Lectura MAX30101
+*/
+void TaskMAX30101( void *pvParameters ){
+    for ( ;; ){
+        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            bioSensor.check();
+            while (bioSensor.available()) {
+                uint32_t ir = bioSensor.getFIFOIR();
+                bioSensor.nextSample();
+                //Serial.println(ir);
+                 // Evaluamos si la muestra IR corresponde a un latido. Esti fakka bastabte
+                if (checkForBeat(ir) == true && ir >=90000) {
+                    long actualTime  = millis();
+                    if (lastBeat >= 0) {
+                        unsigned long delta = actualTime - lastBeat;
+                        beatsPerMinute = 60000.0 / delta;
+                        Serial.println(beatsPerMinute);
+                        // desechamo los valores imposibles
+                        if (beatsPerMinute < 255.0 && beatsPerMinute > 20.0) {
+                            rates[rateSpot++] = (byte)beatsPerMinute;
+                            rateSpot %= RATE_SIZE;
+
+                            // Promedio  4 latidos
+                            beatAvg = 0;
+                            for (byte x = 0; x < RATE_SIZE; x++) {
+                                beatAvg += rates[x];
+                            }
+                            beatAvg /= RATE_SIZE;
+
+                            Serial.printf(" Latido Inst: %.1f | AVG: %d BPM\n", 
+                                          beatsPerMinute, beatAvg);
+                        }
+                    }
+                    lastBeat = actualTime;
+                }
+            }
+
+            //  liberamos el i2c
+            xSemaphoreGive(i2cMutex);
+        }
+
+        // 3. Pausa breve (10 ms) para ceder tiempo al planificador de FreeRTOS---Recomendado IA--es correcto pausar una tarea sn bloquear el procesador
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    }
+
+/**
+ * TASK 2 Lectura MLX90632
+*/
+void TaskMLX90632(void *pvParameters) {
+    for (;;) {
+        //  Espera no bloqueante 1 segundo entre lecturas de temperatura
+        vTaskDelay(pdMS_TO_TICKS(1000));
+
+        // solicita el uso del I2c si se está procesando algo, como la fifo del max30101 espera sin bloqueos 100ms
+        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            
+            // Leemos la temperatura del objeto/piel
+            tempPielGlobal = tempSensor.getObjectTemp();
+            
+            // Liberamos el bus I2C 
+            xSemaphoreGive(i2cMutex);
+
+            // Mostramos por la consola debug
+            Serial.printf("- TEMP objeto: %.2f °C | BPM AVG: %d -\n", tempPielGlobal, beatAvg);
+        }
+    }
+}
+
+/**
+ * TASK 3 Gestión UDP
+*/
+void TaskUDP(void *pvParameters) {
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(500)); // Enviar cada 500 ms no bloqueante
+
+        if (WiFi.status() == WL_CONNECTED) {
+            //Serial.println("conectado a wifi");
+            udp.beginPacket(udpAddress, udpPort);
+            udp.printf("{\"bpm\":%.1f,\"bpm_avg\":%d,\"temp\":%.2f}", 
+                       beatsPerMinute, beatAvg, tempPielGlobal);
+            udp.endPacket();
+        }
+    }
+}
+
+void setup() {
+    Serial.begin(115200);
+    Wire.begin(SDA_PIN, SCL_PIN);
+    Wire.setClock(400000); 
+
+    Serial.printf("\nConectando a la red WiFi: %s", ssid);
+    WiFi.begin(ssid, password);
+    
+    int reintentos = 0;
+    while (WiFi.status() != WL_CONNECTED && reintentos < 20) {
+        delay(500);
+        Serial.print(".");
+        reintentos++;
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.printf("\n[OK] WiFi Conectado. IP del ESP32: %s\n", WiFi.localIP().toString().c_str());
+        
+        // Iniciamos el socket UDP
+        udp.begin(udpPort); 
+    } else {
+        Serial.println("\n[ERROR] No se pudo conectar al WiFi. Revisa el SSID/Password.");
+    }
+
+    // 2. Creamos el Semáforo Mutex para el bus I2C
+    i2cMutex = xSemaphoreCreateMutex();
+
+    if (i2cMutex == NULL) {
+        Serial.println("Error: No se pudo crear el Mutex I2C");
+        while (1); // Detenemos la ejecución si falla la memoria---COPIADO DE IA
+    }
+
+    sensorBioimpedancia.start();
+    while(sensorBioimpedancia.isRunning()!=1)
+    {
+        Serial.println("[ERROR] No pudo iniciarse");
+        Serial.println(sensorBioimpedancia.isRunning());
+        sensorBioimpedancia.start();
+    }
+    Serial.println("[OK] Sensor bioimpedancia funcionando correctamente");
+
+
+    if (!bioSensor.begin(Wire, I2C_SPEED_FAST)) {
+        Serial.println("[ERROR] MAX30101 no detectado en 0x57");
+    } else {
+        Serial.println("[OK] MAX30101 detectado en 0x57");
+        
+        byte powerLevel = 0x1F;   // Potencia de LED (~6mA)
+        byte sampleAverage = 4;   // Promedia 4 muestras para suavizar la onda
+        byte ledMode = 2;          // Modo 2 LEDs (Rojo e Infrarrojo)
+        int sampleRate = 100;      // 100 Hz (100 muestras/seg)
+        int pulseWidth = 411;      // Ancho de pulso de 411 us
+        int adcRange = 4096;       // Rango ADC
+        
+        bioSensor.setup(powerLevel, sampleAverage, ledMode, sampleRate, pulseWidth, adcRange);
+    }
+
+    // 3. Inicialización del MLX90632 (Temperatura Infrarroja) en 0x3B
+    MLX90632::status statusError;
+    if (!tempSensor.begin(0x3B, Wire, statusError)) {
+        Serial.println("[ERROR] MLX90632 no detectado en 0x3B");
+    } else {
+        Serial.println("[OK] MLX90632 detectado en 0x3B");
+    }
+
+    // Tarea MAX30101 -> Núcleo 0 (Prioridad 2, mayor prioridad para no perder muestras)
+    xTaskCreatePinnedToCore(
+        TaskMAX30101,     // Función de la tarea
+        "TaskMAX30101",   // Nombre descriptivo
+        4096,             // Tamaño de la pila (Stack size en bytes)
+        NULL,             // Parámetros de entrada
+        2,                // Prioridad (2 = Alta)
+        NULL,             // Manejador de la tarea
+        0                 // Núcleo 0
+    );
+
+    // Tarea MLX90632 -> Núcleo 1 (Prioridad 1)
+    xTaskCreatePinnedToCore(
+        TaskMLX90632,     // Función de la tarea
+        "TaskMLX90632",   // Nombre descriptivo
+        4096,             // Tamaño de la pila
+        NULL,             // Parámetros de entrada
+        1,                // Prioridad (1 = Normal)
+        NULL,             // Manejador de la tarea
+        1                 // Núcleo 1
+    );
+
+    //Tarea UDP 
+    xTaskCreatePinnedToCore(
+        TaskUDP,      
+        "TaskUDP",      
+        4096, 
+        NULL, 
+        1, 
+        NULL, 
+        1
+    ); 
+
+    Serial.println("\n....FreRTOS iniciado bien");
+}
+
+ 
+
+void loop() {
+
+}

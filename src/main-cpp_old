@@ -1,0 +1,89 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include "MAX30105.h"
+#include "heartRate.h"
+#include "SparkFun_MLX90632_Arduino_Library.h"
+
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+MAX30105 bioSensor;
+MLX90632 tempSensor;
+
+bool maxOk = false;
+bool mlxOk = false;
+
+// Variables de pulso
+const byte RATE_SIZE = 8;
+byte rates[RATE_SIZE];
+byte rateSpot = 0;
+long lastBeat = 0;
+
+float beatsPerMinute = 0;
+int beatAvg = 0;
+
+unsigned long lastTempPrint = 0;
+
+void setup() {
+  Serial.begin(115200);
+  while (!Serial && millis() < 3000);
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(400000);
+
+  Serial.println("\n=== DISPOSITIVO MÉDICO: PRUEBA TRI-LED Y TEMPERATURA ===");
+
+  // 1. Inicialización MAX30101 en Modo 3 (Multi-LED: Rojo + IR + Verde)
+  if (!bioSensor.begin(Wire, I2C_SPEED_FAST)) {
+    Serial.println("[ERROR] MAX30101 no detectado en 0x57.");
+  } else {
+    maxOk = true;
+    
+    // Cambiado el 3er parámetro a '3' para habilitar los 3 LED en el FIFO
+    bioSensor.setup(0x24, 4, 3, 100, 411, 4096);
+    
+    // Potencia para cada LED
+    bioSensor.setPulseAmplitudeRed(0x24);
+    bioSensor.setPulseAmplitudeIR(0x24);
+    bioSensor.setPulseAmplitudeGreen(0x24);
+    
+    Serial.println("[OK] MAX30101 listo en Modo Tri-LED.");
+  }
+
+  // 2. Inicialización MLX90632
+  MLX90632::status statusError;
+  if (!tempSensor.begin(0x3B, Wire, statusError)) {
+    Serial.printf("[ERROR] MLX90632 no detectado en 0x3B (Error %d).\n", statusError);
+  } else {
+    mlxOk = true;
+    Serial.println("[OK] MLX90632 listo.");
+  }
+}
+
+void loop() {
+  if (!maxOk || !mlxOk) return;
+
+  // Actualiza el búfer FIFO del MAX30101 en cada ciclo
+  bioSensor.check();
+
+  // Muestra la telemetría cada 1 segundo de forma no bloqueante
+  if (millis() - lastTempPrint > 1000) {
+    lastTempPrint = millis();
+
+    float tempObjeto = tempSensor.getObjectTemp();
+
+    // Leemos los datos más recientes del FIFO si hay muestras disponibles
+    if (bioSensor.available()) {
+      uint32_t redValue   = bioSensor.getFIFORed();
+      uint32_t irValue    = bioSensor.getFIFOIR();
+      uint32_t greenValue = bioSensor.getFIFOGreen();
+      bioSensor.nextSample(); // Avanza al siguiente dato del FIFO
+
+      Serial.println("--------------------------------------------------");
+      Serial.printf("MLX90632 -> Temp. Objeto: %.2f °C\n", tempObjeto);
+      Serial.printf("MAX30101 -> Red: %lu | IR: %lu | Green: %lu\n", redValue, irValue, greenValue);
+    } else {
+      Serial.printf("MLX90632 -> Temp. Objeto: %.2f °C | MAX30101: Esperando muestra...\n", tempObjeto);
+    }
+  }
+}

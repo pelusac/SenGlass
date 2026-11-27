@@ -1,0 +1,47 @@
+
+
+#include <Arduino.h>
+#include <Wire.h>
+#include "eda_max30009.hpp"
+
+// Instanciamos la clase del MAX30009 pasándole el bus global 'Wire'
+eda_max30009 sensorBioimpedancia(Wire); 
+// OtroSensor sensorAuxiliar(Wire, 0x68); // Otro dispositivo en el mismo bus
+
+void setup() {
+    Serial.begin(9600);
+    
+    // Inicializar el bus I2C una única vez globalmente
+    // Opcional: puedes pasar pines específicos si usas ESP32 -> Wire.begin(SDA_PIN, SCL_PIN);
+    Wire.begin(); 
+    Wire.setClock(100000);
+
+    sensorBioimpedancia.start();
+    while(sensorBioimpedancia.isRunning()!=1)
+    {
+        Serial.println("No pudo iniciarse");
+        Serial.println(sensorBioimpedancia.isRunning());
+        sensorBioimpedancia.start();
+    }
+    Serial.println("Sensor bioimpedancia funcionando correctamente");
+}
+
+void loop() {
+    // Lecturas periódicas
+    float data;
+    delay(20);
+    uint8_t status = sensorBioimpedancia.readData(&data);
+    if(status)
+    {
+        Serial.print("Z:");
+        Serial.println(data);
+        /*Serial.print("G:");
+        Serial.println(sensorBioimpedancia.getGain());
+        Serial.print("Scale:");
+        Serial.println(sensorBioimpedancia.getScale());
+        */
+    }
+    else
+        Serial.println("Error lectura");
+    
+}

@@ -1,0 +1,103 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include "MAX30105.h"
+#include "SparkFun_MLX90632_Arduino_Library.h"
+#include "heartRate.h"
+
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+MAX30105 bioSensor;
+MLX90632 tempSensor;
+
+//Variables planificador
+unsigned long lastTimeTemp = 0;
+const unsigned long INTERVAL_TIME = 1000;
+
+//Variable cálculo frecuencia cardiaca
+const byte RATE_SIZE = 4;
+byte rates[RATE_SIZE];
+byte rateSpot = 0;
+unsigned long lastBeat = 0;
+float beatsPerMinute = 0;
+int beatAvg = 0;
+unsigned long sensorTimeMs = 0;
+
+void setup(){
+    Serial.begin(115200);
+    Wire.begin(SDA_PIN, SCL_PIN);
+    Wire.setClock(400000);
+
+    if(!bioSensor.begin(Wire, I2C_SPEED_FAST)){
+        Serial.println("Fallo dirección MAX30101 en 0x57");
+    } else {
+        Serial.println("Max30101 detectado en 0x57");
+        byte powerLevel = 0x1F; // Potencia de LED (~6mA)
+        byte sampleAverage = 4; // Promedia 4 muestras para filtrar ruido
+        byte ledMode = 2;        // Modo 2 LEDs (Rojo e Infrarrojo)
+        int sampleRate = 100;    // 100 lecturas por segundo (100 Hz)
+        int pulseWidth = 411;    // Ancho de pulso de 411 us
+        int adcRange = 4096;     // Rango de escala completa del ADC
+        bioSensor.setup(powerLevel, sampleAverage, ledMode, sampleRate, pulseWidth, adcRange);
+    }
+    // Inicialización del MLX90632 (Dirección 0x3B)
+    MLX90632:: status statusError;
+    if(!tempSensor.begin(0x3B, Wire, statusError)){
+        Serial.println("Fallo dirección MLX90632 en 0x3B");
+    } else {
+        Serial.println("MLX90632 detectado en 0x3B");
+    }
+}
+
+void loop (){
+    //Check si el sensor tiene nuevas muestras
+    //if (sensorTimeMs == 0) sensorTimeMs = millis();
+    bioSensor.check();
+    while(bioSensor.available()){
+        uint32_t red = bioSensor.getFIFORed();
+        uint32_t ir = bioSensor.getFIFOIR();
+        bioSensor.nextSample();
+        //sensorTimeMs += 40;
+        if( checkForBeat(ir)==true){
+            unsigned long delta = millis() - lastBeat;
+            //long delta = sensorTimeMs - lastBeat;
+            lastBeat = millis();
+            //lastBeat = sensorTimeMs;
+            beatsPerMinute = 60000.0 / delta;
+            Serial.println(beatsPerMinute);
+            if( beatsPerMinute < 255 && beatsPerMinute > 20){
+                rates[rateSpot++] = (byte)beatsPerMinute;
+                rateSpot %= RATE_SIZE;
+                beatAvg = 0;
+                for(byte x = 0; x < RATE_SIZE; x++){
+                    beatAvg += rates[x];
+                }
+                beatAvg /= RATE_SIZE;
+                
+            }
+            Serial.printf(" LATIDO DETECTADO! BPM: %.1f | Promedio: %d BPM\n", beatsPerMinute, beatAvg);
+            
+            }
+        
+        //Serial.printf("IR: %u | RED: %u\n", ir, red);
+    }
+  /*  
+    if( (millis() - lastTimeTemp >= INTERVAL_TIME) && beatAvg != 0){
+    //Lectura temperatura MLX90632
+    lastTimeTemp = millis();
+    float tempPiel = tempSensor.getObjectTemp();
+    float tempInternal = tempSensor.getSensorTemp();
+    Serial.printf("Temp Object: %.2f ºC | Temp Internal: %.2f ºC\n", tempPiel, tempInternal);
+    beatAvg = 0;
+    
+    //Lectura valores brutos ADC MAX 90101
+    //uint32_t redValue = bioSensor.getRed();
+    //uint32_t irValue = bioSensor.getIR();
+
+    //Lecturas brutas
+    //Serial.printf("Temp Object: %.2f ºC | Temp Internal: %.2f | IR (ADC): %u | Red (ADC): %u\n", tempPiel, tempInternal, redValue, irValue); 
+   
+    
+    }
+ */
+}
