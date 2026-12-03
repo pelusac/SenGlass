@@ -297,7 +297,7 @@ void setup() {
         byte sampleAverage = 4;   // Promedia 4 muestras para suavizar la onda Options: 1, 2, 4, 8, 16, 32
         byte ledMode = 3;          // Modo 3 LEDs (Rojo e Infrarrojo y verde)
         int sampleRate = 1000;      // 100 Hz (100 muestras/seg) //Options: 50, 100, 200, 400, 800, 1000, 1600, 3200
-        int pulseWidth = 411;      // Ancho de pulso de 411 us //Options: 69, 118, 215, 411
+        int pulseWidth = 215;      // Ancho de pulso de 411 us 18bits //Options: 69, 118, 215(17bits), 411 OJO con 411 us el tiempo entre pulsos es de 1107us más de 1ms
         int adcRange = 4096;       // Rango ADC Options: 2048, 4096, 8192, 16384
         
         bioSensor.setup(powerLevel, sampleAverage, ledMode, sampleRate, pulseWidth, adcRange);
