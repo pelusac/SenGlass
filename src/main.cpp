@@ -1,3 +1,10 @@
+/**
+ * SenGlasses 
+ * @ SenGlass (EDA)  
+ * @ Authors: Alberto J. Molina, Alejandro Gallardo
+ * Biological signal acquisition system
+ * 
+*/
 #include <Arduino.h>
 #include <Wire.h>
 #include <WiFi.h>
