@@ -142,12 +142,13 @@ WiFiUDP udp;
  *
  * @param pvParameters FreeRTOS task parameters (unused).
  */
+
 void TaskMAX30101( void *pvParameters ){
     //vTaskSuspend(NULL);
     //Initialize the reference tick count for periodic task execution.
     TickType_t xLastWakeTime = xTaskGetTickCount();
 
-    //Define the task execution period (4ms)
+    //Define the task execution period (4ms)(250Hz)
     const TickType_t xFrequency = pdMS_TO_TICKS(4); 
 
     //Buffer used to temporarily store PPG measurements.
@@ -230,91 +231,187 @@ void TaskMAX30101( void *pvParameters ){
 }
 
 /**
- * TASK 2 Lectura MLX90632
-*/
+ * @brief Skin temperature acquisition task using the MLX90632 sensor.
+ *
+ * This task periodically reads the infrared object temperature
+ * measured by the MLX90632 sensor.
+ *
+ * Access to the shared I2C bus is protected by a mutex to prevent
+ * simultaneous communication requests from different acquisition tasks.
+ *
+ * Each temperature measurement is stored in a data packet and
+ * transferred to the shared FreeRTOS queue for UDP transmission.
+ *
+ * Task execution period: 200 ms (5 Hz).
+ *
+ * @param pvParameters FreeRTOS task parameters (unused).
+ */
+
 void TaskMLX90632(void *pvParameters) {
+
+    // Suspend the task until explicitly resumed.
     vTaskSuspend(NULL);
+
+    // Initialize the reference tick count for periodic execution.
     TickType_t xLastWakeTime = xTaskGetTickCount();
-    const TickType_t xFrequency = pdMS_TO_TICKS(200); // 5 Hz (200 ms)
+
+    // Define the task execution period (200 ms)(5Hz).
+    const TickType_t xFrequency = pdMS_TO_TICKS(200); 
+
     for (;;) {
-        //Si la tarea se atrasa se resetea el tiempo  CHATGPT
+
+        // Adjust the reference time if the task execution is delayed.
         if ((xTaskGetTickCount() - xLastWakeTime) > xFrequency) {
             xLastWakeTime = xTaskGetTickCount();
         }
-         //Ejecución precisa a 5Hz 200ms
+        // Wait until the next scheduled execution time.
         vTaskDelayUntil( &xLastWakeTime, xFrequency);
-        // solicita el uso del I2c si se está procesando algo, como la fifo del max30101 espera sin bloqueos 100ms
+
+        // Request exclusive access to the I2C bus.
         if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
             
-            // Leemos la temperatura del objeto/piel
+           // Acquire the infrared object temperature measurement.
             tempPielGlobal = tempSensor.getObjectTemp();
+
+            // Display the measured temperature for debugging.
             Serial.print(">TEMP:");
             Serial.println(tempPielGlobal);
-            // Liberamos el bus I2C 
+
+            // Release the I2C bus after completing the measurement.
             xSemaphoreGive(i2cMutex);
+
+            // Create a data packet containing the temperature measurement.
             dataPacket tempData;
             tempData.sensorType = SENSOR_ST;
+
+            // Update the temperature acquisition counter.
             count_st++;
             tempData.count = count_st;
+
+            // Store the temperature measurement in the first data field.
             tempData.data[0] = (float)tempPielGlobal;
+
+            // Transfer the packet to the shared sensor data queue.
             xQueueSend( queueSensor, &tempData, 0); 
-            // Mostramos por la consola debug
+            // for debugging
             //Serial.printf("- TEMP objeto: %.2f °C | GREEN RAW: %u -\n", tempPielGlobal, greenRawGlobal);
         }
-        //  Espera no bloqueante 1 segundo entre lecturas de temperatura
-        //vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
 
 /**
- * TASK 3 Lectura MAX30009 Prueba
+ * @brief EDA acquisition task using the MAX30009 sensor.
+ *
+ * This task periodically retrieves electrodermal activity (EDA)
+ * measurements through the MAX30009 sensor interface.
+ *
+ * Sensor acquisition is performed only when the sensor reports
+ * that it is running. The I2C mutex protects access to the shared
+ * communication bus.
+ *
+ * Each acquired measurement is stored in a data packet and
+ * transferred to the shared FreeRTOS queue.
+ *
+ * Task execution period: 20 ms (50 Hz).
+ *
+ * @param pvParameters FreeRTOS task parameters (unused).
  */
+
 void TaskMAX30009 (void *pvParameters){
+
+    // Suspend the task until explicitly resumed.
     vTaskSuspend(NULL);
+
+    // Initialize the reference tick count for periodic execution.
     TickType_t xLastWakeTime = xTaskGetTickCount();
-    const TickType_t xFrequency = pdMS_TO_TICKS(20); // 50 Hz (20 ms)
+
+    // Define the task execution period (20 ms)(50Hz).
+    const TickType_t xFrequency = pdMS_TO_TICKS(20); 
+
+    // Variable used to store the acquired EDA measurement.
     float edaData = 0.0;
     for(;;){
+
+        // Adjust the reference time if the task execution is delayed.
         if ((xTaskGetTickCount() - xLastWakeTime) > xFrequency) {
             xLastWakeTime = xTaskGetTickCount();
         }
+
+        // Wait until the next scheduled execution time.
         vTaskDelayUntil( &xLastWakeTime, xFrequency); //20ms
+
+        // Request exclusive access to the I2C bus.
         if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
             ////! QUITAR LA NEGACIón
+            // Check whether the MAX30009 sensor is operating.
             if ( sensorBioimpedancia.isRunning()){
+
+                // Create a data packet for the EDA measurement.
                 dataPacket tempData;
                 tempData.sensorType = SENSOR_EDA;
+
+                // Update the EDA acquisition counter.
                 count_eda++;
                 tempData.count = count_eda;
-                //tempData.data[0] = random();
+                
+                // Retrieve the latest EDA measurement.
                 sensorBioimpedancia.readData( &edaData );
+
+                // Store the acquired measurement in the data packet.
                 tempData.data[0] = edaData;
-                //Serial.println(edaData);
+                
+                // Transfer the packet to the shared sensor data queue.
                 xQueueSend( queueSensor, &tempData, 0); 
             }
+
+            // Release the I2C bus after completing sensor operations.
             xSemaphoreGive( i2cMutex );
         }
     }
 }
 
 /**
- * TASK 4 Gestión UDP
-*/
+ * @brief UDP communication task for wireless sensor data transmission.
+ *
+ * This task continuously monitors the shared FreeRTOS queue and
+ * retrieves data packets generated by the sensor acquisition tasks.
+ *
+ * When a packet is received and a WiFi connection is available,
+ * its binary representation is transmitted to the configured
+ * UDP destination address and port.
+ *
+ * Queue reception uses an indefinite blocking wait, allowing the
+ * task to remain inactive until new sensor data becomes available.
+ *
+ * @param pvParameters FreeRTOS task parameters (unused).
+ */
+
 void TaskUDP(void *pvParameters) {
     //vTaskSuspend(NULL);
+    // Temporary structure used to receive sensor data packets.
     dataPacket dataSensor;
     for (;;) {
-        //vTaskDelay(pdMS_TO_TICKS(250)); // Enviar cada 500 ms no bloqueante
+        
+        // Wait indefinitely until a new data packet is available.
         if(xQueueReceive(queueSensor, &dataSensor, portMAX_DELAY) == pdTRUE){
+
+            // Check whether the ESP32 is connected to the WiFi network.
             if (WiFi.status() == WL_CONNECTED) {
                 //uint32_t samples = 1;
                 //Serial.println("conectado a wifi");
+
+                // Initialize a UDP packet addressed to the configured destination.
                 udp.beginPacket(udpAddress, udpPort);
+
+
                 /* if( dataSensor.sensorType == SENSOR_PPG ){
                     samples = PPG_BUFFER_SIZE;
                     udp.write((uint8_t*)&dataSensor, sizeof(dataSensor));
                 } */
+
+                // Transmit the complete binary data packet.
                 udp.write((uint8_t*)&dataSensor, sizeof(dataSensor));
+                
                 //para debugger
                 /* uint16_t tempMillis = millis();
                 Serial.println( tempMillis); */
@@ -326,6 +423,7 @@ void TaskUDP(void *pvParameters) {
                  udp.printf("\n"); */
                 //Serial.printf("%u,%u,%.2f\n", dataSensor.sensorType, dataSensor.count, dataSensor.data[0]);
                 
+                // Finalize and send the UDP packet.
                 udp.endPacket();
             }
         }
