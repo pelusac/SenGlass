@@ -32,54 +32,85 @@
 #include "MAX30105.h"
 #include "SparkFun_MLX90632_Arduino_Library.h"
 
+/**
+ * Hardware adquisition parameters
+*/
 
+// I2C communication pins
 #define SDA_PIN 21
 #define SCL_PIN 22
+//Maximum number of floating point  values in a data packet
 #define MAX_BUFFER_SIZE 50
+
+//Number of PPG samples stored before generating a data packet
 #define PPG_BUFFER_SIZE 50
+
+//EDA buffer
 #define EDA_BUFFER_SIZE 20
 
-//Instancias a las clases de los sensores
+/**
+ * Sensors instances 
+*/
+// Instances of the sensors used for physiological signal acquisition
+
 MAX30105 bioSensor;
 MLX90632 tempSensor;
 eda_max30009 sensorBioimpedancia(Wire);
 
-//nomenclatura sensores index
+/**
+ * Sensor identification
+*/
+//Numerical identifier used to distinguish the different physiological signals within the transmitted data packets.
 enum sensorType {
     SENSOR_PPG = 0,
     SENSOR_EDA = 1,
     SENSOR_ST =2
 };
 
-//structura para los datos
-//Dato = estructura con identificador contador y dato
+/**
+ * Data packet definitions
+*/
+//Data structure used to organize sensor measurements before transfering.
+//The packed attribute prevents compiler-generated padding, maintaining a fixed binary packed layout.
 struct __attribute__((packed)) dataPacket {
-    uint8_t sensorType; //8 bits
-    uint16_t count;     //16 bits
-    float data[MAX_BUFFER_SIZE];         //32 bits 7bytes en total ahora no lo sé
+    uint8_t sensorType;         //Sensor identifier (8 bits)
+    uint16_t count;             //Packet counter (16 bits)
+    float data[MAX_BUFFER_SIZE];//Measurement array ( 32-bit floating-point values)
 };
 
-//contadores paquetes
+/**
+ * Global packet counters by each sensor.
+*/
 uint16_t count_ppg = 0;
 uint16_t count_eda = 0;
 uint16_t count_st = 0;
 
-
-// Objeto Mutex para proteger el bus I2C-Recomendado IA
+/**
+ * Synchronization and data management
+*/
+// Mutex used to ensure exclusive access to shared I2C bus.
 SemaphoreHandle_t i2cMutex;
 
-//Objeto para la cola de datos de los sensores
+//FreRTOS queue used to transfer acquired sensor data from taks to the UDP communication task.
 QueueHandle_t queueSensor;
 
-
+/**
+ * Global variables for debugger
+*/
 volatile uint32_t greenRawGlobal = 0;
 volatile float tempPielGlobal = 0.0;
 
 
 
-// Configuración de red WiFi y destino UDP
+/**
+ * WiFi and UDP configuration
+*/
+//WiFi network, credentials and UDP destination configuration.
+//These parameters must be adapted to the network environment.
 const char *ssid = "smartChairEPS";          //  Cambiar por tu red
 const char *password = "smartChairEPS";    //  Cambiar por tu contraseña
+
+//Broadcast destination address for UDP.
 const char *udpAddress = "255.255.255.255";  //  Cambiar por la IP de tu PC/Servidor
 const int udpPort = 12345;                 // Puerto UDP
 /* const char *ssid = "MiFibra-B9DE";          //  Cambiar por tu red
@@ -87,69 +118,114 @@ const char *password = "hrsYC9kR";    //  Cambiar por tu contraseña
 const char *udpAddress = "255.255.255.255";  //  Cambiar por la IP de tu PC/Servidor
 const int udpPort = 12345;                 // Puerto UDP */
 
-
+//UDP communication instance.
 WiFiUDP udp;
 
 
 
 
 /**
- * TASK 1 Lectura MAX30101 Núcleo 1 250Hz
-*/
+ * @brief PPG acquisition task using the MAX30101 sensor.
+ *
+ * This task periodically retrieves green-channel PPG measurements
+ * from the sensor FIFO. The I2C mutex is used to ensure exclusive
+ * access to the shared communication bus.
+ *
+ * An exponential moving average (EMA) filter is applied to the
+ * acquired measurements to obtain a smoothed PPG signal.
+ *
+ * Raw measurements are stored in a local buffer. Once the buffer
+ * reaches its maximum capacity, a data packet is generated and
+ * transferred to the shared FreeRTOS queue.
+ *
+ * Task execution period: 4 ms (250 Hz).
+ *
+ * @param pvParameters FreeRTOS task parameters (unused).
+ */
 void TaskMAX30101( void *pvParameters ){
     //vTaskSuspend(NULL);
+    //Initialize the reference tick count for periodic task execution.
     TickType_t xLastWakeTime = xTaskGetTickCount();
-    const TickType_t xFrequency = pdMS_TO_TICKS(4); // 250 Hz (4 ms)
+
+    //Define the task execution period (4ms)
+    const TickType_t xFrequency = pdMS_TO_TICKS(4); 
+
+    //Buffer used to temporarily store PPG measurements.
     static float ppgBuffer[PPG_BUFFER_SIZE];
     static uint8_t ppgIndex = 0;
-    //Variable filtro EMA
+
+    //EMA filter state and smoothing coefficient.
     static float ppgFiltered = 0.0f;
     const float alpha = 0.2f; 
+
     for ( ;; ){
-         
+        
+        //Maintain the periodic execution schedule
         if ((xTaskGetTickCount() - xLastWakeTime) > xFrequency) {
             xLastWakeTime = xTaskGetTickCount();
         }
-        //Sustituimos vTaskDelay por un retardo preciso de 4ms-250Hz
+        //Wait until the next scheduled execution time.
         vTaskDelayUntil(&xLastWakeTime, xFrequency);
-        //Solicita control del bus I2C. Espera máximo 10 ms si está trabajando
+
+        //Request exclusive access to the I2C bus.
+        //The task waits for a maximun of 10ms.
         if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+
+            //Check whether new measurement are available in the sensor FIFO.
             bioSensor.check();
+
             while (bioSensor.available()) {
+
+                //Retrieve the latest green-channel PPG measurement.
                 uint32_t greenVal = bioSensor.getFIFOGreen();
+
+                //Update the global variable with the latest raw measurement.
                 greenRawGlobal = greenVal;
+
+                //Advance to the next FIFO sample.
                 bioSensor.nextSample();
 
-                //FILTRO EMA CHATGPT
+                //Apply an exponential moving average (EMA) filter.
+                //The firs measurement initalizes the filter state.
                 if( ppgFiltered == 0.0f ){
-                     ppgFiltered = (float)greenVal; // Inicialización en la primera muestra
+                     ppgFiltered = (float)greenVal; 
                 } else {
                     ppgFiltered = (alpha * (float)greenVal) + ((1.0f - alpha) * ppgFiltered);
                 }
                 
+                // Difplay filtered and raw PPG for debugging.
                 Serial.print(">PPGFiltered:");
                 Serial.println(ppgFiltered);
                 Serial.print(">PPGRaw:");
                 Serial.println(greenVal);
 
+                //Update the PPG acquisition counter.
                 count_ppg++;
+
+                //Store the raw measurement in the local acquisition buffer.
                 ppgBuffer[ppgIndex++] = (float)greenVal;
+
+                //Generate a data packet when the vuffer is full
                 if ( ppgIndex >= PPG_BUFFER_SIZE ){
+
                     dataPacket biosensorData;
                     biosensorData.sensorType = SENSOR_PPG;
                     biosensorData.count = count_ppg;
+
+                    //Copy the buffered PPG measurements into the data packet.
                     memcpy(biosensorData.data, ppgBuffer, sizeof(ppgBuffer));
+
+                    //Transfer the packet to the shared sensor data queue.
                     xQueueSend( queueSensor, &biosensorData, 0); 
+
+                    //Reset the buffer index.
                     ppgIndex = 0;
                 //Serial.println(greenRawGlobal);
                 }
             }
-            //  liberamos el i2c
+            //Release the I2C bus.
             xSemaphoreGive(i2cMutex);
         }
-        // 3. Pausa breve (4 ms ~250Hz) para ceder tiempo al planificador de FreeRTOS---Recomendado IA--es correcto pausar una tarea sn bloquear el procesador
-        //vTaskDelay(pdMS_TO_TICKS(4));
-       
     }
 }
 
