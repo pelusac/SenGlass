@@ -430,14 +430,43 @@ void TaskUDP(void *pvParameters) {
     }
 }
 
+/**
+ * @brief Initializes the SenGlasses hardware and software components.
+ *
+ * This function performs the initial configuration of the ESP32
+ * platform, including serial communication, the I2C bus, WiFi
+ * connectivity, and the synchronization mechanisms required by
+ * the FreeRTOS tasks.
+ *
+ * The three physiological sensors (MAX30101, MLX90632 and MAX30009)
+ * are initialized and configured according to their respective
+ * acquisition requirements.
+ *
+ * Finally, the FreeRTOS tasks responsible for sensor acquisition
+ * and UDP communication are created and assigned to specific
+ * processor cores and priority levels.
+ */
+
 void setup() {
+    
+    // Initialize serial communication for debugging and monitoring.
     Serial.begin(115200);
+
+    // Initialize the I2C communication bus using the configured GPIO pins.
     Wire.begin(SDA_PIN, SCL_PIN);
+
+    // Configure the I2C clock frequency to 400 kHz.
     Wire.setClock(400000); 
 
-    Serial.printf("\nConectando a la red WiFi: %s", ssid);
+    /**
+     * WiFi network initialization.
+    */
+
+    // Start the connection process using the configured network credentials.
+    Serial.printf("\nConnecting to WiFi network: %s", ssid);
     WiFi.begin(ssid, password);
     
+    // Wait for WiFi connection, with a maximum of 20 attempts.
     int reintentos = 0;
     while (WiFi.status() != WL_CONNECTED && reintentos < 20) {
         delay(500);
@@ -446,24 +475,40 @@ void setup() {
     }
 
     if (WiFi.status() == WL_CONNECTED) {
-        Serial.printf("\n[OK] WiFi Conectado. IP del ESP32: %s\n", WiFi.localIP().toString().c_str());
+
+        // Display the ESP32 IP address after successful connection.
+        Serial.printf("\n[OK] WiFi connected. ESP32 IP address: %s\n", WiFi.localIP().toString().c_str());
         
-        // Iniciamos el socket UDP
+        // Initialize the UDP communication socket.
         udp.begin(udpPort); 
     } else {
-        Serial.println("\n[ERROR] No se pudo conectar al WiFi. Revisa el SSID/Password.");
+
+        //Report a connection failure through the serial interface.
+        Serial.println("\n[ERROR] Unable to connect to WiFi. Check SSID and password.");
     }
 
-    // 2. Creamos el Semáforo Mutex para el bus I2C
+    /**
+     * FreeRTOS synchronization and data queue initialization
+    */
+
+    // Create a mutex to control concurrent access to the I2C bus.
     i2cMutex = xSemaphoreCreateMutex();
+
+    // Create a queue capable of storing up to 100 sensor data packets.
     queueSensor = xQueueCreate(100, sizeof(dataPacket));
 
+    // Verify successful mutex creation.
     if (i2cMutex == NULL) {
-        Serial.println("Error: No se pudo crear el Mutex I2C");
-        while (1); // Detenemos la ejecución si falla la memoria---COPIADO DE IA
+        Serial.println("Error: Unable to create I2C mutex");
+        while (1); 
     }
+    /**
+     * MAX30009 sensor initialization
+    */
 
+    // Initialize the MAX30009 sensor interface.
     sensorBioimpedancia.start();
+
     /* while(sensorBioimpedancia.isRunning()!=1)
     {
         Serial.println("[ERROR] No pudo iniciarse");
@@ -472,102 +517,114 @@ void setup() {
     }
     Serial.println("[OK] Sensor bioimpedancia funcionando correctamente"); */
     
+    /**
+     * MAX30101 sensor initialization and configuration
+    */
+
+    //Initialize communication with the MAX30101 sensor using the I2C bus.
     if (!bioSensor.begin(Wire, I2C_SPEED_FAST)) {
-        Serial.println("[ERROR] MAX30101 no detectado en 0x57");
+        Serial.println("[ERROR] MAX30101 not detected at address 0x57");
     } else {
-        Serial.println("[OK] MAX30101 detectado en 0x57");
+        Serial.println("[OK] MAX30101 detected at address 0x57");
         /**
-         * 0x1F 6,2 mA 0x3F 12,6 mA 0x5F 19 mA 0x7F 25,4 mA 0x9F 31,8 mA 0xFF 50 mA aprox.
+         * 0x1F 6,2 mA 0x3F 12,6 mA 0x5F 19 mA 0x7F 25,4 mA 0x9F 31,8 mA 0xFF 50 mA aprox Led current values.
         */
-        byte powerLevel = 0x1F;   // Potencia de LED (~6mA)
-        byte sampleAverage = 4;   // Promedia 4 muestras para suavizar la onda Options: 1, 2, 4, 8, 16, 32
-        byte ledMode = 3;          // Modo 3 LEDs (Rojo e Infrarrojo y verde)
-        int sampleRate = 1000;      // 100 Hz (100 muestras/seg) //Options: 50, 100, 200, 400, 800, 1000, 1600, 3200
-        int pulseWidth = 215;      // Ancho de pulso de 411 us 18bits //Options: 69, 118, 215(17bits), 411 OJO con 411 us el tiempo entre pulsos es de 1107us más de 1ms
-        int adcRange = 4096;       // Rango ADC Options: 2048, 4096, 8192, 16384
+        byte powerLevel = 0x1F;     // LED current configurationv (~6mA)
+        byte sampleAverage = 4;     // Number of consecutive samples averaged by the sensor. Options: 1, 2, 4, 8, 16, 32
+        byte ledMode = 3;           // Enable three-LED operating mode (Red, IR and Green).
+        int sampleRate = 1000;      // Configure the sensor sampling rate.100 Hz (100 sample/sec) //Options: 50, 100, 200, 400, 800, 1000, 1600, 3200
+        int pulseWidth = 215;       // Configure the LED pulse width and ADC resolution. Pulse width 411 us 18bits //Options: 69, 118, 215(17bits), 411 OJO con 411 us el tiempo entre pulsos es de 1107us más de 1ms
+        int adcRange = 4096;        // Configure the analog-to-digital converter measurement range.: 2048, 4096, 8192, 16384
         
+        // Apply the acquisition configuration to the MAX30101.
         bioSensor.setup(powerLevel, sampleAverage, ledMode, sampleRate, pulseWidth, adcRange);
+
+        // Disable the Red and Infrared LED channels.
         bioSensor.setPulseAmplitudeRed(0);
         bioSensor.setPulseAmplitudeIR(0);
+
+        // Configure the Green LED channel for PPG acquisition.
         bioSensor.setPulseAmplitudeGreen(0x1F);
-        
     }
 
-    // 3. Inicialización del MLX90632 (Temperatura Infrarroja) en 0x3B
+    /**
+     * MLX90632 infrared temperature sensor initialization.
+    */
+
+    // Initialize the MLX90632 sensor using its I2C address (0x3B).
     MLX90632::status statusError;
+
+
     if (!tempSensor.begin(0x3B, Wire, statusError)) {
-        Serial.println("[ERROR] MLX90632 no detectado en 0x3B");
+        Serial.println("[ERROR] not detected at address 0x3B");
     } else {
-        Serial.println("[OK] MLX90632 detectado en 0x3B");
+        Serial.println("[OK] MLX90632 detected at address 0x3B");
     }
 
-    // Tarea MAX30101 -> Núcleo 0 (Prioridad 2, mayor prioridad para no perder muestras)
+    
+    /**
+     * FreeRTOS task creation and processor core assignment
+    */
+
+    // Create the MAX30101 PPG acquisition task.
+    // Assigned to core 1 with priority level 4.
     xTaskCreatePinnedToCore(
-        TaskMAX30101,     // Función de la tarea
-        "TaskMAX30101",   // Nombre descriptivo
-        4096,             // Tamaño de la pila (Stack size en bytes)
-        NULL,             // Parámetros de entrada
-        4,                // Prioridad (4 = Alta)
-        NULL,             // Manejador de la tarea
-        1                 // Núcleo 1
+        TaskMAX30101,     // Task function
+        "TaskMAX30101",   // Task name
+        4096,             // Stack size (bytes)
+        NULL,             // Task parameters
+        4,                // Task priority
+        NULL,             // Task handle
+        1                 // Processor core assignment
     );
 
-    // Tarea MLX90632 -> Núcleo 1 (Prioridad 1)
+    // Create the MLX90632 temperature acquisition task.
+    // Assigned to core 1 with priority level 2.
     xTaskCreatePinnedToCore(
-        TaskMLX90632,     // Función de la tarea
-        "TaskMLX90632",   // Nombre descriptivo
-        4096,             // Tamaño de la pila
-        NULL,             // Parámetros de entrada
-        2,                // Prioridad (1 = Normal)
-        NULL,             // Manejador de la tarea
-        1                 // Núcleo 1
+        TaskMLX90632,     // Task function
+        "TaskMLX90632",   // Task name
+        4096,             // Stack size (bytes)
+        NULL,             // Task parameters
+        2,                // Task priority
+        NULL,             // Task handle
+        1                 // Processor core assignment
     );
 
-    // Tarea MLX90632 -> Núcleo 1 (Prioridad 1)
+    // Create the MAX30009 EDA acquisition task.
+    // Assigned to core 1 with priority level 3.
     xTaskCreatePinnedToCore(
-        TaskMAX30009,     // Función de la tarea
-        "TaskMAX30009",   // Nombre descriptivo
-        4096,             // Tamaño de la pila
-        NULL,             // Parámetros de entrada
-        3,                // Prioridad (1 = Normal)
-        NULL,             // Manejador de la tarea
-        1                 // Núcleo 1
+        TaskMAX30009,     // Task function
+        "TaskMAX30009",   // Task name
+        4096,             // Stack size (bytes)
+        NULL,             // Task parameters
+        3,                // Task priority
+        NULL,             // Task handle
+        1                 // Processor core assignment
     );
    
-    //Tarea UDP 
+    // Create the UDP communication task.
+    // Assigned to core 0 with priority level 1.
     xTaskCreatePinnedToCore(
-        TaskUDP,      
-        "TaskUDP",      
-        4096, 
-        NULL, 
-        1, 
-        NULL, 
-        0
+        TaskUDP,          // Task function
+        "TaskUDP",        // Task name
+        4096,             // Stack size (bytes)
+        NULL,             // Task parameters
+        1,                // Task priority
+        NULL,             // Task handle
+        0                 // Processor core assignment
     ); 
 
-    Serial.println("\n....FreRTOS iniciado bien");
+    // Indicate that the FreeRTOS task initialization sequence is complete.
+    Serial.println("\n....FreeRTOS initialized successfully");
 }
 
  
-
+/**
+ * @brief Main Arduino application loop.
+ *
+ * The main loop does not perform any active acquisition or data
+ * processing operations. These activities are handled independently
+ * by the FreeRTOS tasks created during system initialization.
+ */
 void loop() {
-    //vTaskDelay(pdMS_TO_TICKS(1000));
-    /* static unsigned long lastTime = 0;
-    unsigned long currentTime = millis();
-    static uint32_t averagePPG;
-    static uint8_t count;
-    if (currentTime - lastTime >= 4)
-    {
-        //averagePPG = greenRawGlobal;
-        averagePPG += greenRawGlobal;
-        count++;
-        lastTime = currentTime;
-        if (count >= 15 ){
-            averagePPG = averagePPG / count;
-            Serial.print(">PPG:");
-            Serial.println(averagePPG);
-            averagePPG = 0;
-            count = 0;
-        }
-    } */
 }
