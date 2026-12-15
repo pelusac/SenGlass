@@ -1,22 +1,34 @@
 /**
- * SenGlasses 
- * @ SenGlass (EDA)  
- * @ Authors: Alberto J. Molina, Alejandro Gallardo
- * Biological signal acquisition system
+ * @project SenGlasses
+ * @file main.cpp
+ * @authors Alberto J. Molina, Alejandro Gallardo
+ * @brief Biological signal acquisition system based on the ESP32 platform
+ * SenGlasses is a wearable system designed for the acquisition of physiological signals, including photoplethysmography (PPG),
+ * electrodermal activity (EDA), and skin temperature. 
  * 
+ * The system integrates multiple sensors through an I2C communication bus and uses FreeRTOS tasks for concurrent data acquisition.
+ * Acquired measurements are transferred wirelessly using UDP communication over a WIFI network.
 */
+
+/**
+ * Libraries
+*/
+// Arduino framework and hardware communications interfaces
+
 #include <Arduino.h>
 #include <Wire.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
-#include "eda_max30009.hpp"
 
-// Cabeceras nativas de FreeRTOS en ESP32
+// FreRTOS libraries for task management and synchronization
+
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
 
-// Librerías de los sensores
+// Sensors libraries
+
+#include "eda_max30009.hpp"
 #include "MAX30105.h"
 #include "SparkFun_MLX90632_Arduino_Library.h"
 
