@@ -3,6 +3,7 @@
  * @file main.cpp
  * @authors Alberto J. Molina, Alejandro Gallardo
  * @brief Biological signal acquisition system based on the ESP32 platform
+ * @details
  * SenGlasses is a wearable system designed for the acquisition of physiological signals, including photoplethysmography (PPG),
  * electrodermal activity (EDA), and skin temperature. 
  * 
