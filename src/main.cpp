@@ -10,7 +10,7 @@
  * The system integrates multiple sensors through an I2C communication bus and uses FreeRTOS tasks for concurrent data acquisition.
  * Acquired measurements are transferred wirelessly using UDP communication over a WIFI network.
 */
-///solo un test
+
 /**
  * Libraries
 */
